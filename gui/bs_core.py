@@ -202,6 +202,8 @@ class ScanCaps:
     default_source: str = ""
     max_width_mm: float = 215.9
     max_height_mm: float = 355.6
+    supports_skip_blank: bool = False
+    supports_autodeskew: bool = False
 
 
 def _option_values(line: str) -> tuple[list[str], str]:
@@ -241,6 +243,10 @@ def scan_caps(device_key: str, timeout: float = 40) -> ScanCaps:
             m = re.search(r"[-0-9.]+\.\.([0-9.]+)mm", line)
             if m:
                 caps.max_width_mm = float(m.group(1))
+        elif line.startswith("--SkipBlankPage"):
+            caps.supports_skip_blank = True
+        elif line.startswith("--AutoDeskew"):
+            caps.supports_autodeskew = True
         elif line.startswith("-y "):
             m = re.search(r"[-0-9.]+\.\.([0-9.]+)mm", line)
             if m:
@@ -401,6 +407,8 @@ def scan(
     source: str = "平台玻璃",
     adf: bool = False,
     caps: ScanCaps | None = None,
+    skip_blank: bool = False,
+    autodeskew: bool = False,
     on_progress: Callable[[float, str], None] | None = None,
 ) -> list[Path]:
     """掃描並回傳產生的 PNG 路徑（ADF 多頁時依序回傳）。"""
@@ -422,6 +430,11 @@ def scan(
         cmd += ["--resolution", params["resolution"]]
     if "source" in params:
         cmd += ["--source", params["source"]]
+    # 掃描器內建的空白頁略過：ADF 雙面常掃到背面空白，交給機器判斷最準
+    if skip_blank and caps.supports_skip_blank:
+        cmd += ["--SkipBlankPage=yes"]
+    if autodeskew and caps.supports_autodeskew:
+        cmd += ["--AutoDeskew=yes"]
     if plan.batch:
         cmd += [f"--batch={outdir / 'scan%03d.png'}"]
     else:
@@ -698,11 +711,84 @@ def op_autocrop(image: Image.Image) -> Image.Image:
     return image.crop(box) if box else image
 
 
-def op_whiten(image: Image.Image) -> Image.Image:
-    """去底色／白平衡：把偏灰的紙背景拉成純白。"""
-    if image.mode == "L":
-        return ImageOps.autocontrast(image, cutoff=0.5)
-    return ImageOps.autocontrast(image, cutoff=0.5)
+def _to_rgb_array(image: Image.Image):
+    import numpy as np
+    rgb = image.convert("RGB")
+    return rgb, np.asarray(rgb).astype(np.float32)
+
+
+def is_blank(image: Image.Image, std_max: float = 6.0, dark_ratio_max: float = 0.002) -> bool:
+    """判斷是否為空白頁（用來丟掉雙面掃到的空白面）。
+
+    標準：亮度幾乎均勻，且「明顯偏暗」的像素比例極低。
+    """
+    import numpy as np
+    _, arr = _to_rgb_array(image)
+    lum = arr.mean(axis=2)
+    if lum.std() > std_max:
+        return False
+    return float((lum < 190).mean()) <= dark_ratio_max
+
+
+def op_whiten(image: Image.Image, white_ratio: float = 0.94) -> Image.Image:
+    """去底色：把紙張背景拉成純白，**但不放大雜點**。
+
+    舊版直接用 ImageOps.autocontrast，對「幾乎全白的空白頁」會把極淡的
+    背面殘影（show-through）拉伸成滿版雜訊（實測放大 36 倍）。文件掃描
+    需要的其實只有兩件事：
+
+      1. 空白頁 → 直接給白，不要做任何對比拉伸
+      2. 有內容的頁 → 以紙白為準做白平衡，再把接近紙白的像素壓成純白
+
+    這樣淡灰的透印會一起被壓成白，而真正較深的字不會被動到。
+    """
+    import numpy as np
+    rgb, arr = _to_rgb_array(image)
+    lum = arr.mean(axis=2)
+    lo = float(np.percentile(lum, 1))
+    hi = float(np.percentile(lum, 99))
+
+    # 幾乎均勻 → 判定空白，直接純白（避免把殘影拉出來）
+    if hi - lo < 8.0 or is_blank(image):
+        return Image.new("RGB", rgb.size, "white")
+
+    # 以「紙白」做逐通道白平衡（消掉偏綠／偏紅的紙張底色）
+    paper = np.percentile(arr, 90, axis=(0, 1))
+    scale = 255.0 / np.maximum(paper, 1.0)
+    out = np.clip(arr * scale, 0, 255)
+
+    # 接近紙白的像素一律純白（透印／雜點都在這一區）
+    out[out.mean(axis=2) >= 255.0 * white_ratio] = 255.0
+    return Image.fromarray(out.astype(np.uint8), "RGB")
+
+
+def op_remove_showthrough(image: Image.Image, strength: float = 1.0) -> Image.Image:
+    """去除透印／背面殘影：把「紙白以下一小段」的淡灰全部壓成白。
+
+    比 op_whiten 積極：用 levels 方式把白點放在紙白之下、
+    黑點放在真實墨色附近，中間的淡影就被夾成白色。
+    代價是淺色內容（很淡的鉛筆、水印）也會被犧牲。
+    """
+    import numpy as np
+    rgb, arr = _to_rgb_array(image)
+    lum = arr.mean(axis=2)
+    lo = float(np.percentile(lum, 2))
+    paper = float(np.percentile(lum, 95))
+
+    if paper - lo < 8.0 or is_blank(image):
+        return Image.new("RGB", rgb.size, "white")
+
+    # 白點：紙白往下 5%~15%（strength 越大夾得越多）
+    margin = 0.05 + 0.10 * max(0.0, min(1.0, strength))
+    white_point = paper * (1.0 - margin)
+    # 黑點：真實墨色
+    ink = lum[lum < white_point]
+    black_point = float(np.percentile(ink, 5)) if ink.size else lo
+    span = max(white_point - black_point, 1.0)
+
+    out = (arr - black_point) * (255.0 / span)
+    out = np.clip(out, 0, 255)
+    return Image.fromarray(out.astype(np.uint8), "RGB")
 
 
 def op_grayscale(image: Image.Image) -> Image.Image:
@@ -740,6 +826,7 @@ def op_deskew_hint(image: Image.Image) -> float:
 class Document:
     def __init__(self) -> None:
         self.pages: list[Page] = []
+        self.last_scan_skipped: int = 0     # 上一次掃描自動略過的空白頁數
         self.index = 0
         self._undo: list[tuple] = []
         self._redo: list[tuple] = []
@@ -857,6 +944,9 @@ class Document:
     def whiten(self) -> bool:
         return self._apply_image_op(op_whiten)
 
+    def remove_showthrough(self, strength: float = 1.0) -> bool:
+        return self._apply_image_op(lambda img: op_remove_showthrough(img, strength))
+
     def deskew(self) -> bool:
         page = self.current
         if page is None:
@@ -880,6 +970,17 @@ class Document:
         for page in self.pages:
             page.brightness = 0
             page.contrast = 0
+
+    def drop_blank_pages(self) -> int:
+        """刪掉判定為空白的頁面，回傳刪了幾頁。"""
+        blanks = [i for i, p in enumerate(self.pages) if is_blank(p.base)]
+        if not blanks:
+            return 0
+        self._push_undo(("list",), self._page_state())
+        for i in reversed(blanks):
+            self.pages.pop(i)
+        self.index = max(0, min(self.index, len(self.pages) - 1))
+        return len(blanks)
 
     def delete_current(self) -> bool:
         if not self.pages:
@@ -999,12 +1100,15 @@ def scan_to_document(
     adf: bool = False,
     auto_crop: bool = True,
     auto_enhance: bool = True,
+    skip_blank: bool = True,
+    autodeskew: bool = False,
     on_progress: Callable[[float, str], None] | None = None,
 ) -> list[Page]:
     outdir = WORKDIR / "scan"
     files = scan(
         device_key, outdir,
         mode=mode, resolution=resolution, source=source, adf=adf,
+        skip_blank=skip_blank, autodeskew=autodeskew,
         on_progress=on_progress,
     )
     pages: list[Page] = []
@@ -1018,6 +1122,13 @@ def scan_to_document(
             page.base = op_whiten(page.base)
             page.touch()
         pages.append(page)
+
+    dropped = 0
+    if skip_blank:
+        kept = [p for p in pages if not is_blank(p.base)]
+        dropped = len(pages) - len(kept)
+        pages = kept
+    doc.last_scan_skipped = dropped
     doc.add_many(pages)
     return pages
 

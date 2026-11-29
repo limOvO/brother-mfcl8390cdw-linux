@@ -675,6 +675,14 @@ class ScanPage(Gtk.Box):
         self.source_hint.add_css_class("dim-label")
         self.source_hint.set_wrap(True)
         b1.append(self.source_hint)
+
+        self.skip_blank_switch = Gtk.Switch()
+        self.skip_blank_switch.set_active(True)
+        self.skip_blank_switch.set_halign(Gtk.Align.END)
+        self.skip_blank_switch.set_tooltip_text(
+            "雙面掃描常會掃到空白面；開啟後交給掃描器略過，掃完再自行檢查一次")
+        self.skip_blank_switch.connect("notify::active", lambda *_: win.save_ui_state())
+        b1.append(row("跳過空白頁", self.skip_blank_switch))
         self.scan_btn = Gtk.Button(label="開始掃描")
         self.scan_btn.add_css_class("suggested-action")
         self.scan_btn.connect("clicked", lambda *_: win.start_scan())
@@ -816,7 +824,13 @@ class ScanPage(Gtk.Box):
         self.bw_b = Gtk.Button(label="黑白（二值化）")
         self.bw_b.connect("clicked", lambda *_: win.edit(lambda: win.doc.binarize(160)))
         self.white_b = Gtk.Button(label="去底色")
+        self.white_b.set_tooltip_text("以紙白為準把背景拉白，不會放大雜點")
         self.white_b.connect("clicked", lambda *_: win.edit(win.doc.whiten))
+        self.deshow_b = Gtk.Button(label="去除透印")
+        self.deshow_b.set_tooltip_text(
+            "把紙白以下的淡灰（背面殘影、透印）壓成白；\n"
+            "比「去底色」積極，很淡的鉛筆或浮水印也會被清掉")
+        self.deshow_b.connect("clicked", lambda *_: win.edit(win.doc.remove_showthrough))
         self.auto_crop_b = Gtk.Button(label="自動裁切白邊")
         self.auto_crop_b.connect("clicked", lambda *_: win.edit(win.doc.autocrop))
         self.deskew_b = Gtk.Button(label="校正歪斜")
@@ -827,7 +841,8 @@ class ScanPage(Gtk.Box):
         enh_box.set_margin_bottom(8)
         enh_box.set_margin_start(8)
         enh_box.set_margin_end(8)
-        for w in (self.gray_b, self.bw_b, self.white_b, self.auto_crop_b, self.deskew_b):
+        for w in (self.gray_b, self.bw_b, self.white_b, self.deshow_b,
+                  self.auto_crop_b, self.deskew_b):
             w.add_css_class("flat")
             enh_box.append(w)
         enh_pop.set_child(enh_box)
@@ -1011,7 +1026,7 @@ class ScanPage(Gtk.Box):
     def _refresh_buttons(self):
         has = bool(self.win.doc.pages)
         for w in (self.del_b, self.dup_b, self.up_b, self.down_b, self.rot_l, self.rot_r,
-                  self.flip_b, self.gray_b, self.bw_b, self.white_b, self.auto_crop_b,
+                  self.flip_b, self.gray_b, self.bw_b, self.white_b, self.deshow_b, self.auto_crop_b,
                   self.deskew_b, self.crop_toggle, self.adjust_btn, self.enh_btn):
             w.set_sensitive(has)
         self.prev_btn.set_sensitive(has and self.win.doc.index > 0)
@@ -1275,6 +1290,7 @@ class StudioWindow(Adw.ApplicationWindow):
             "redo": lambda *_: self.redo(),
             "about": lambda *_: self.show_about(),
             "clear": lambda *_: self.clear_document(),
+            "drop-blank": lambda *_: self.drop_blank_pages(),
         }.items():
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", handler)
@@ -1293,6 +1309,7 @@ class StudioWindow(Adw.ApplicationWindow):
         s2.append("儲存圖片…", "win.save-images")
         menu.append_section(None, s2)
         s3 = Gio.Menu()
+        s3.append("刪除空白頁", "win.drop-blank")
         s3.append("清除目前文件", "win.clear")
         menu.append_section(None, s3)
         menu.append("關於 Brother Studio", "win.about")
@@ -1494,6 +1511,7 @@ class StudioWindow(Adw.ApplicationWindow):
         adf = source != C.SOURCE_FLATBED
         auto_crop = dd.autocrop_switch.get_active()
         auto_enhance = dd.enhance_switch.get_active()
+        skip_blank = dd.skip_blank_switch.get_active()
 
         # 先算出真正會用的來源，雙面不支援就在送出前就講清楚
         plan = C.plan_scan(self.caps, mode, resolution, source, adf) if self.caps else None
@@ -1516,7 +1534,7 @@ class StudioWindow(Adw.ApplicationWindow):
             return C.scan_to_document(
                 self.doc, dev.key, mode=mode, resolution=resolution, source=source,
                 adf=adf, auto_crop=auto_crop, auto_enhance=auto_enhance,
-                on_progress=progress,
+                skip_blank=skip_blank, on_progress=progress,
             )
 
         def done(pages, err):
@@ -1529,7 +1547,13 @@ class StudioWindow(Adw.ApplicationWindow):
             self.show_page("scan")
             self.scan_page.canvas.set_zoom("fit")
             self.refresh_all()
-            self.status(f"掃描完成：{len(pages)} 頁")
+            skipped = getattr(self.doc, "last_scan_skipped", 0)
+            msg = f"掃描完成：{len(pages)} 頁"
+            if skipped:
+                msg += f"（略過 {skipped} 張空白頁）"
+            self.status(msg)
+            if skipped:
+                self.toast(f"已略過 {skipped} 張空白頁")
             self.run_post_action(pages)
 
         self._async(work, done)
@@ -1604,6 +1628,15 @@ class StudioWindow(Adw.ApplicationWindow):
                                int(dd.contrast_scale.get_value())):
             self.refresh_canvas()
         return False
+
+    def drop_blank_pages(self):
+        n = self.doc.drop_blank_pages()
+        if n:
+            self.refresh_all()
+            self.status(f"已刪除 {n} 張空白頁")
+            self.toast(f"已刪除 {n} 張空白頁")
+        else:
+            self.toast("沒有判定為空白的頁面")
 
     def clear_document(self):
         if not self.doc.pages:
@@ -1887,6 +1920,7 @@ class StudioWindow(Adw.ApplicationWindow):
             "filename_prefix": sp.prefix_entry.get_text(),
             "auto_crop": sp.autocrop_switch.get_active(),
             "auto_enhance": sp.enhance_switch.get_active(),
+            "skip_blank": sp.skip_blank_switch.get_active(),
             "printer": dd_value(pp.printer_dd),
             "paper": dd_value(pp.paper_dd),
             "duplex": dd_value(pp.duplex_dd),
@@ -1907,6 +1941,7 @@ class StudioWindow(Adw.ApplicationWindow):
         sp.prefix_entry.set_text(cfg.get("filename_prefix", "scan"))
         sp.autocrop_switch.set_active(bool(cfg.get("auto_crop", True)))
         sp.enhance_switch.set_active(bool(cfg.get("auto_enhance", True)))
+        sp.skip_blank_switch.set_active(bool(cfg.get("skip_blank", True)))
         self.set_output_dir(Path(cfg.get("output_dir", str(Path.home() / "文件" / "掃描"))))
         sp._on_action_changed()
         dd_select(pp.paper_dd, cfg.get("paper", "A4"))
