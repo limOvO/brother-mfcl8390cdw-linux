@@ -115,10 +115,10 @@ def make_demo_pages() -> list[C.Page]:
 
 class BrotherStudioApp(Adw.Application):
     def __init__(self, screenshot: str | None = None, demo: bool = False,
-                 open_paths=None, no_anim: bool = False):
+                 open_paths=None, no_anim: bool = False, non_unique: bool = False):
         # 截圖／測試時用 NON_UNIQUE，避免被既有實例接管而收不到 activate；
         # 正式執行時接受「檔案管理員雙擊開啟」帶來的檔案（HANDLES_OPEN）
-        flags = (Gio.ApplicationFlags.NON_UNIQUE if screenshot
+        flags = (Gio.ApplicationFlags.NON_UNIQUE if (screenshot or non_unique)
                  else Gio.ApplicationFlags.HANDLES_OPEN)
         super().__init__(application_id=APP_ID, flags=flags)
         self.screenshot = screenshot

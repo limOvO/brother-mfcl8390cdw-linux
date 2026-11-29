@@ -671,10 +671,10 @@ class ScanPage(Gtk.Box):
         self.source_dd = make_dropdown(["平台玻璃", "ADF 單面", "ADF 雙面"],
                                        self._on_source_changed)
         b1.append(row("進紙來源", self.source_dd))
-        self.adf_switch = Gtk.Switch()
-        self.adf_switch.set_halign(Gtk.Align.END)
-        self.adf_switch.connect("notify::active", lambda *_: win.save_ui_state())
-        b1.append(row("ADF 多頁掃描", self.adf_switch))
+        self.source_hint = Gtk.Label(xalign=0)
+        self.source_hint.add_css_class("dim-label")
+        self.source_hint.set_wrap(True)
+        b1.append(self.source_hint)
         self.scan_btn = Gtk.Button(label="開始掃描")
         self.scan_btn.add_css_class("suggested-action")
         self.scan_btn.connect("clicked", lambda *_: win.start_scan())
@@ -736,7 +736,13 @@ class ScanPage(Gtk.Box):
         self.win.toast(f"文件已帶到列印分頁（{len(self.win.doc)} 頁）")
 
     def _on_source_changed(self):
-        self.adf_switch.set_active(dd_value(self.source_dd).startswith("ADF"))
+        source = dd_value(self.source_dd)
+        if source == C.SOURCE_FLATBED:
+            self.source_hint.set_text("單頁掃描（平台玻璃）")
+        elif source == C.SOURCE_ADF_DUPLEX:
+            self.source_hint.set_text("送紙器多頁 · 雙面（每張紙兩面各一頁）")
+        else:
+            self.source_hint.set_text("送紙器多頁 · 單面")
         self.win.save_ui_state()
 
     def _on_action_changed(self):
@@ -1453,10 +1459,21 @@ class StudioWindow(Adw.ApplicationWindow):
             if caps.resolutions:
                 dd.res_dd.set_model(Gtk.StringList.new([str(r) for r in caps.resolutions]))
                 dd_select(dd.res_dd, str(caps.default_resolution))
-            options = ["平台玻璃"]
-            if any("Document Feeder" in s for s in caps.sources):
-                options += ["ADF 單面", "ADF 雙面"]
+            # 只列出這台裝置真的支援的來源；雙面要真的有 duplex 來源才給
+            options = [C.SOURCE_FLATBED]
+            if C.supports_adf(caps):
+                options.append(C.SOURCE_ADF_SINGLE)
+                if C.supports_duplex(caps):
+                    options.append(C.SOURCE_ADF_DUPLEX)
+            prev = dd_value(dd.source_dd)
             dd.source_dd.set_model(Gtk.StringList.new(options))
+            # set_model 會把選取歸零，這裡把使用者原本的選擇還原回去
+            if prev in options:
+                dd_select(dd.source_dd, prev)
+            elif not C.supports_duplex(caps) and prev == C.SOURCE_ADF_DUPLEX:
+                dd_select(dd.source_dd, C.SOURCE_ADF_SINGLE)
+                self.toast("這台掃描器的送紙器不支援雙面，已改為 ADF 單面")
+            dd._on_source_changed()
             self.status("掃描器就緒")
 
         self._async(work, done)
@@ -1473,15 +1490,24 @@ class StudioWindow(Adw.ApplicationWindow):
             resolution = int(dd_value(dd.res_dd) or 300)
         except ValueError:
             resolution = 300
-        source = dd_value(dd.source_dd) or "平台玻璃"
-        adf = dd.adf_switch.get_active()
+        source = dd_value(dd.source_dd) or C.SOURCE_FLATBED
+        adf = source != C.SOURCE_FLATBED
         auto_crop = dd.autocrop_switch.get_active()
         auto_enhance = dd.enhance_switch.get_active()
+
+        # 先算出真正會用的來源，雙面不支援就在送出前就講清楚
+        plan = C.plan_scan(self.caps, mode, resolution, source, adf) if self.caps else None
+        if plan and plan.warning and source == C.SOURCE_ADF_DUPLEX:
+            self.toast(plan.warning)
+            self.status(plan.warning)
+            return
+        src_label = (plan.params.get("source", "") if plan else source) or source
+        kind = "雙面" if (plan and plan.duplex) else ("ADF" if adf else "平台")
 
         self.busy_start()
         self.progress.set_visible(True)
         self.progress.pulse()
-        self.status(f"掃描中…（{mode} {resolution}dpi {'ADF' if adf else '平台'}）")
+        self.status(f"掃描中…（{mode} {resolution}dpi · {kind} · {src_label}）")
 
         def progress(value, message):
             GLib.idle_add(self._scan_progress, value, message)
@@ -1855,7 +1881,7 @@ class StudioWindow(Adw.ApplicationWindow):
             "scan_mode": dd_value(sp.mode_dd),
             "scan_resolution": dd_value(sp.res_dd),
             "scan_source": dd_value(sp.source_dd),
-            "adf": sp.adf_switch.get_active(),
+            "adf": dd_value(sp.source_dd) != C.SOURCE_FLATBED,
             "action": dd_value(sp.action_dd),
             "output_dir": self.cfg.get("output_dir"),
             "filename_prefix": sp.prefix_entry.get_text(),
@@ -1875,9 +1901,9 @@ class StudioWindow(Adw.ApplicationWindow):
     def restore_ui_state(self):
         cfg, sp, pp = self.cfg, self.scan_page, self.print_page
         dd_select(sp.mode_dd, cfg.get("scan_mode", "彩色"))
-        dd_select(sp.source_dd, cfg.get("scan_source", "平台玻璃"))
+        dd_select(sp.source_dd, cfg.get("scan_source", C.SOURCE_FLATBED))
+        sp._on_source_changed()
         dd_select(sp.action_dd, cfg.get("action", "加入文件（可編輯）"))
-        sp.adf_switch.set_active(bool(cfg.get("adf", False)))
         sp.prefix_entry.set_text(cfg.get("filename_prefix", "scan"))
         sp.autocrop_switch.set_active(bool(cfg.get("auto_crop", True)))
         sp.enhance_switch.set_active(bool(cfg.get("auto_enhance", True)))

@@ -254,10 +254,15 @@ MODE_MAP = {
     "黑白": ("Black & White", "Lineart", "Binary"),
 }
 
+SOURCE_FLATBED = "平台玻璃"
+SOURCE_ADF_SINGLE = "ADF 單面"
+SOURCE_ADF_DUPLEX = "ADF 雙面"
+SOURCE_CHOICES = [SOURCE_FLATBED, SOURCE_ADF_SINGLE, SOURCE_ADF_DUPLEX]
+
 SOURCE_MAP = {
-    "平台玻璃": ("FlatBed", "Flatbed"),
-    "ADF 單面": ("Automatic Document Feeder",),
-    "ADF 雙面": ("Duplex",),
+    SOURCE_FLATBED: ("FlatBed", "Flatbed"),
+    SOURCE_ADF_SINGLE: ("Automatic Document Feeder",),
+    SOURCE_ADF_DUPLEX: ("Duplex",),
 }
 
 
@@ -274,23 +279,117 @@ def _pick_value(available: Iterable[str], wanted: tuple[str, ...]) -> str:
     return ""
 
 
-def resolve_scan_params(
+def _is_duplex_source(name: str) -> bool:
+    return "duplex" in name.lower()
+
+
+def _is_flatbed_source(name: str) -> bool:
+    low = name.lower()
+    return "flatbed" in low or "platen" in low
+
+
+def _is_feeder_source(name: str) -> bool:
+    low = name.lower()
+    return "feeder" in low or "adf" in low
+
+
+def pick_source(sources: Iterable[str], wanted: str) -> str:
+    """把 GUI 的來源選項對應到裝置真正支援的 --source 字串。
+
+    這裡不能只靠「關鍵字有出現就算」：
+      "Automatic Document Feeder(left aligned)"               ← 單面
+      "Automatic Document Feeder(left aligned,Duplex)"        ← 雙面
+    兩個都以 "Automatic Document Feeder" 開頭，用 startswith 比對
+    永遠會選到排在前面的單面那台，雙面就「沒生效」。
+    所以雙面要**明確要求 duplex 存在**，單面要**明確排除 duplex**。
+    """
+    srcs = [s for s in sources if s]
+    if not srcs:
+        return ""
+
+    if wanted == SOURCE_FLATBED:
+        return _pick_value(srcs, SOURCE_MAP[SOURCE_FLATBED])
+
+    feeders = [s for s in srcs if _is_feeder_source(s)]
+    if not feeders:
+        # 有些 backend 只用 FlatBed/ADF 兩個字，沒有 "feeder" 字樣
+        feeders = [s for s in srcs if not _is_flatbed_source(s)]
+    if not feeders:
+        return ""
+
+    duplex_ones = [s for s in feeders if _is_duplex_source(s)]
+    single_ones = [s for s in feeders if not _is_duplex_source(s)]
+
+    if wanted == SOURCE_ADF_DUPLEX:
+        if duplex_ones:
+            # 優先 left aligned（與 Brother PPD 的預設一致）
+            for s in duplex_ones:
+                if "left" in s.lower():
+                    return s
+            return duplex_ones[0]
+        return ""          # 裝置沒有雙面來源 → 交由上層報錯，不要靜默掃單面
+
+    # ADF 單面
+    for s in single_ones:
+        if "left" in s.lower():
+            return s
+    if single_ones:
+        return single_ones[0]
+    return ""
+
+
+def supports_duplex(caps: ScanCaps) -> bool:
+    return any(_is_duplex_source(s) for s in caps.sources)
+
+
+def supports_adf(caps: ScanCaps) -> bool:
+    return any(_is_feeder_source(s) for s in caps.sources)
+
+
+@dataclass
+class ScanPlan:
+    """一次掃描的完整決策結果（給 GUI 顯示用）。"""
+
+    params: dict[str, str]
+    batch: bool
+    duplex: bool
+    warning: str = ""
+
+
+def plan_scan(
     caps: ScanCaps, mode: str, resolution: int, source: str, adf: bool
-) -> dict[str, str]:
+) -> ScanPlan:
     params: dict[str, str] = {}
+    warning = ""
+
     m = _pick_value(caps.modes, MODE_MAP.get(mode, ("Color",)))
     if m:
         params["mode"] = m
     if caps.resolutions:
         nearest = min(caps.resolutions, key=lambda r: abs(r - int(resolution)))
         params["resolution"] = str(nearest)
-    if adf:
-        src = _pick_value(caps.sources, ("Duplex", "Automatic Document Feeder"))
-    else:
-        src = _pick_value(caps.sources, SOURCE_MAP.get(source, ("FlatBed",)))
+
+    # 來源：以 GUI 的來源選項為準；adf 只決定「要不要多頁批次」
+    src = pick_source(caps.sources, source)
+    duplex = False
+    if not src and source != SOURCE_FLATBED:
+        # 要求 ADF 但裝置沒有 → 退回平台玻璃並告知
+        src = pick_source(caps.sources, SOURCE_FLATBED)
+        warning = f"這台掃描器沒有「{source}」，改用平台玻璃"
     if src:
         params["source"] = src
-    return params
+        duplex = _is_duplex_source(src)
+        if source == SOURCE_ADF_DUPLEX and not duplex:
+            warning = "這台掃描器的送紙器不支援雙面，會只掃單面"
+
+    batch = bool(adf) and source != SOURCE_FLATBED
+    return ScanPlan(params=params, batch=batch, duplex=duplex, warning=warning)
+
+
+def resolve_scan_params(
+    caps: ScanCaps, mode: str, resolution: int, source: str, adf: bool
+) -> dict[str, str]:
+    return plan_scan(caps, mode, resolution, source, adf).params
 
 
 def scan(
@@ -311,7 +410,10 @@ def scan(
         old.unlink(missing_ok=True)
 
     caps = caps or scan_caps(device_key)
-    params = resolve_scan_params(caps, mode, resolution, source, adf)
+    plan = plan_scan(caps, mode, resolution, source, adf)
+    params = plan.params
+    if plan.warning and source == SOURCE_ADF_DUPLEX and not plan.duplex:
+        raise StudioError(plan.warning)
 
     cmd = ["scanimage", "-d", device_key, "--format=png", "--progress"]
     if "mode" in params:
@@ -320,7 +422,7 @@ def scan(
         cmd += ["--resolution", params["resolution"]]
     if "source" in params:
         cmd += ["--source", params["source"]]
-    if adf:
+    if plan.batch:
         cmd += [f"--batch={outdir / 'scan%03d.png'}"]
     else:
         cmd += ["-o", str(outdir / "scan000.png")]
