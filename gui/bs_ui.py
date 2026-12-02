@@ -475,11 +475,49 @@ def icon_button(icon: str, tooltip: str, label: str | None = None) -> Gtk.Button
     return btn
 
 
+def _forward_scroll(widget: Gtk.Widget, dy: float) -> bool:
+    """把滾輪位移轉給最近的外層 ScrolledWindow。"""
+    parent = widget.get_parent()
+    while parent is not None:
+        if isinstance(parent, Gtk.ScrolledWindow):
+            adj = parent.get_vadjustment()
+            if adj is not None:
+                adj.set_value(adj.get_value() + dy * 48)
+                return True
+            return False
+        parent = parent.get_parent()
+    return False
+
+
+def no_scroll(widget: Gtk.Widget, *, forward: bool = True):
+    """擋掉滾輪對這個 widget 的影響。
+
+    GTK 的 SpinButton 和 DropDown 只要滑鼠經過就會被滾輪改值/改選項，
+    在設定面板裡很容易不小心改到（例如滾動時把「份數」從 1 變成 3）。
+    這裡在 capture 階段吃掉事件，並把滾動轉給外層 ScrolledWindow，
+    所以側欄本身還是可以正常滾。
+    """
+    ctrl = Gtk.EventControllerScroll()
+    ctrl.set_flags(Gtk.EventControllerScrollFlags.VERTICAL
+                   | Gtk.EventControllerScrollFlags.HORIZONTAL)
+    ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+
+    def on_scroll(_ctrl, _dx, dy):
+        if forward:
+            _forward_scroll(widget, dy)
+        return True          # 吃掉 → 不會傳給 SpinButton / DropDown
+
+    ctrl.connect("scroll", on_scroll)
+    widget.add_controller(ctrl)
+    return ctrl
+
+
 def make_dropdown(values: list[str], on_change=None, width: int = 150) -> Gtk.DropDown:
     dd = Gtk.DropDown.new_from_strings(values)
     dd.set_size_request(width, -1)
     if on_change:
         dd.connect("notify::selected", lambda *_a: on_change())
+    no_scroll(dd)            # 滾輪不要改選項
     return dd
 
 
@@ -825,10 +863,12 @@ class ScanPage(Gtk.Box):
         pbox.set_margin_end(10)
         self.bright_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, -50, 50, 1)
         self.bright_scale.set_draw_value(True)
+        no_scroll(self.bright_scale, forward=False)
         self.bright_scale.set_size_request(220, -1)
         self._bright_sig = self.bright_scale.connect("value-changed", self._on_scale_changed)
         self.contrast_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, -50, 50, 1)
         self.contrast_scale.set_draw_value(True)
+        no_scroll(self.contrast_scale, forward=False)
         self.contrast_scale.set_size_request(220, -1)
         self._contrast_sig = self.contrast_scale.connect("value-changed", self._on_scale_changed)
         pbox.append(row("亮度", self.bright_scale))
@@ -1110,6 +1150,7 @@ class PrintPage(Gtk.Box):
         b2.append(pair("色彩", self.color_dd, "品質", self.quality_dd))
         self.papertype_dd = make_dropdown(C.PAPER_TYPE_CHOICES, self._on_setting_changed, width=100)
         self.copies_spin = Gtk.SpinButton.new_with_range(1, 99, 1)
+        no_scroll(self.copies_spin)          # 滾輪不要改份數
         self.copies_spin.connect("value-changed", lambda *_: self._on_setting_changed())
         b2.append(pair("紙張類型", self.papertype_dd, "份數", self.copies_spin))
         self.fit_switch = Gtk.Switch()
