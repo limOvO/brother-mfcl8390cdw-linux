@@ -63,6 +63,22 @@ APP_CSS = """
     font-size: 0.8em;
     opacity: 0.7;
 }
+.page-card {
+    padding: 8px;
+    border-radius: 10px;
+    background-color: alpha(currentColor, 0.06);
+}
+.page-card:hover {
+    background-color: alpha(currentColor, 0.12);
+}
+.page-selected {
+    outline: 3px solid @accent_bg_color;
+    outline-offset: -3px;
+}
+.page-check {
+    font-weight: bold;
+    color: @accent_bg_color;
+}
 .crop-bar {
     background-color: rgba(20, 20, 22, 0.88);
     color: #f2f2f2;
@@ -315,130 +331,115 @@ class PreviewCanvas(Gtk.DrawingArea):
 # 列印預覽畫布（列印分頁用）
 # ---------------------------------------------------------------------------
 
-class PrintPreviewCanvas(Gtk.DrawingArea):
-    PAPER = {"A4": (210.0, 297.0), "Letter": (215.9, 279.4), "A5": (148.0, 210.0),
-             "Legal": (215.9, 355.6), "A6": (105.0, 148.0), "B5": (182.0, 257.0),
-             "EnvC5": (162.0, 229.0), "EnvDL": (110.0, 220.0)}
+class PageCard(Gtk.Button):
+    """列印預覽的一頁：點一下切換「要不要印」。"""
 
-    def __init__(self):
+    def __init__(self, index: int, texture: Gdk.Texture, selected: bool, on_toggle):
         super().__init__()
-        self.set_draw_func(self._draw)
-        self.set_hexpand(True)
+        self.index = index
+        self.selected = selected
+        self.add_css_class("page-card")
+        self.set_tooltip_text(f"第 {index + 1} 頁：點一下切換列印")
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.pic = Gtk.Picture.new_for_paintable(texture)
+        self.pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+        self.pic.set_can_shrink(True)
+        self.pic.set_size_request(150, 212)          # A4 比例
+        box.append(self.pic)
+
+        foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        foot.set_halign(Gtk.Align.CENTER)
+        self.check = Gtk.Label(label="")
+        self.check.add_css_class("page-check")
+        self.num = Gtk.Label(label=f"第 {index + 1} 頁")
+        self.num.add_css_class("page-badge")
+        foot.append(self.check)
+        foot.append(self.num)
+        box.append(foot)
+
+        self.set_child(box)
+        self.connect("clicked", lambda *_: on_toggle(self.index))
+        self.set_selected(selected)
+
+    def set_selected(self, selected: bool):
+        self.selected = selected
+        if selected:
+            self.add_css_class("page-selected")
+            self.check.set_text("✓")
+        else:
+            self.remove_css_class("page-selected")
+            self.check.set_text("")
+
+
+class PageGrid(Gtk.ScrolledWindow):
+    """可捲動的頁面網格（列印預覽）。
+
+    為什麼不用自繪畫布：舊版每次重繪都把所有頁面重新編碼成 PNG，
+    12 頁就慢到無法滾動，而且自己跳頁沒有動畫。
+    改成原生 ScrolledWindow + FlowBox 之後，滾動交給 GTK（有動畫），
+    圖片只在內容變動時快取一次。
+    """
+
+    def __init__(self, on_toggle):
+        super().__init__()
+        self.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         self.set_vexpand(True)
-        self.scroll_index = 0
-        self.pages: list[Image.Image] = []
-        self.paper = "A4"
-        self.duplex = False
-        self.current = 0
-        scroll = Gtk.EventControllerScroll()
-        scroll.set_flags(Gtk.EventControllerScrollFlags.VERTICAL)
-        scroll.connect("scroll", self._on_scroll)
-        self.add_controller(scroll)
+        self.set_hexpand(True)
+        self.set_kinetic_scrolling(True)
 
-    def set_pages(self, images: list[Image.Image], paper: str, duplex: bool, current: int = 0):
-        self.pages = images
-        self.paper = paper
-        self.duplex = duplex
-        self.current = current
-        per = self._per_page()
-        if self.scroll_index >= len(images):
-            self.scroll_index = 0
-        self.queue_draw()
+        self.flow = Gtk.FlowBox()
+        self.flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.flow.set_valign(Gtk.Align.START)
+        self.flow.set_halign(Gtk.Align.FILL)
+        self.flow.set_homogeneous(False)
+        self.flow.set_max_children_per_line(12)
+        self.flow.set_min_children_per_line(1)
+        self.flow.set_column_spacing(14)
+        self.flow.set_row_spacing(14)
+        self.flow.set_margin_top(16)
+        self.flow.set_margin_bottom(16)
+        self.flow.set_margin_start(16)
+        self.flow.set_margin_end(16)
+        self.set_child(self.flow)
 
-    def _on_scroll(self, _c, _dx, dy):
-        per = max(1, self._per_page())
-        if len(self.pages) <= per:
-            return False
-        step = per if dy > 0 else -per
-        self.scroll_index = max(0, min(self.scroll_index + step,
-                                       max(0, len(self.pages) - per)))
-        self.queue_draw()
-        return True
+        self.on_toggle = on_toggle
+        self.cards: dict[int, PageCard] = {}
+        self._signature: tuple | None = None
+        self._textures: list[Gdk.Texture] = []
+        self._empty = Gtk.Label()
+        self._empty.set_markup("<span size='large'>還沒有文件</span>\n\n先把檔案加進來，或回掃描分頁掃描")
+        self._empty.set_justify(Gtk.Justification.CENTER)
+        self._empty.add_css_class("dim-label")
 
-    def _geometry(self, w: int, h: int):
-        pw, ph = self.PAPER.get(self.paper, self.PAPER["A4"])
-        aspect = ph / pw
-        margin, gap, label_h = 12, 20, 16
-        cols = max(1, int((w - 2 * margin + gap) // 240))
-        sheet_w = (w - 2 * margin - (cols - 1) * gap) / cols
-        sheet_h = sheet_w * aspect
-        max_h = h - 2 * margin - label_h - gap
-        if sheet_h > max_h:
-            sheet_w *= max_h / sheet_h
-            sheet_h = max_h
-        rows = max(1, int((h - 2 * margin) // (sheet_h + label_h + gap)))
-        return cols, sheet_w, sheet_h, rows, margin, gap, label_h
+    def rebuild(self, doc, selection: set[int]):
+        sig = doc.signature()
+        if sig == self._signature and len(self.cards) == len(doc.pages):
+            return
+        self._signature = sig
+        # 清空
+        child = self.flow.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.flow.remove(child)
+            child = nxt
+        self.cards.clear()
+        self._textures = []
 
-    def _per_page(self) -> int:
-        w, h = self.get_width(), self.get_height()
-        if w <= 0 or h <= 0:
-            return 1
-        cols, _sw, _sh, rows, *_ = self._geometry(w, h)
-        return cols * rows
-
-    def _draw(self, area, cr, w, h):
-        cr.set_source_rgb(0.16, 0.16, 0.17)
-        cr.paint()
-        if not self.pages:
-            cr.set_source_rgba(1, 1, 1, 0.35)
-            cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-            cr.set_font_size(15)
-            text = "還沒有文件 — 先把檔案加進來，或回掃描分頁掃描"
-            ext = cr.text_extents(text)
-            cr.move_to((w - ext.width) / 2, h / 2)
-            cr.show_text(text)
+        if not doc.pages:
+            self.flow.append(self._empty)
             return
 
-        cols, sheet_w, sheet_h, rows, margin, gap, label_h = self._geometry(w, h)
-        per_page = cols * rows
-        start = max(0, min(self.scroll_index, max(0, len(self.pages) - 1)))
-        shown = self.pages[start:start + per_page]
-        for i, img in enumerate(shown):
-            col, row = i % cols, i // cols
-            x = margin + col * (sheet_w + gap)
-            y = margin + row * (sheet_h + label_h + gap)
-            self._draw_sheet(cr, x, y, sheet_w, sheet_h, img, start + i + 1, len(self.pages))
+        for i, page in enumerate(doc.pages):
+            tex = pil_to_texture(page.preview(320))
+            self._textures.append(tex)          # 保持參考，避免被回收
+            card = PageCard(i, tex, i in selection, self.on_toggle)
+            self.flow.append(card)
+            self.cards[i] = card
 
-    def _draw_sheet(self, cr, x, y, sw, sh, img: Image.Image, number: int, total: int):
-        cr.set_source_rgba(0, 0, 0, 0.45)
-        cr.rectangle(x + 4, y + 6, sw, sh)
-        cr.fill()
-        cr.set_source_rgb(1, 1, 1)
-        cr.rectangle(x, y, sw, sh)
-        cr.fill()
-
-        margin = sw * 0.06
-        avail_w, avail_h = sw - margin * 2, sh - margin * 2
-        iw, ih = img.size
-        scale = min(avail_w / iw, avail_h / ih)
-        dw = iw * scale
-        dx = x + (sw - dw) / 2
-        dy = y + margin
-        cr.save()
-        cr.translate(dx, dy)
-        cr.scale(scale, scale)
-        cr.set_source_surface(pil_to_surface(img), 0, 0)
-        cr.paint()
-        cr.restore()
-
-        if number - 1 == self.current:
-            cr.set_source_rgba(0.31, 0.62, 1.0, 0.9)
-            cr.set_line_width(2)
-            cr.rectangle(x + 1, y + 1, sw - 2, sh - 2)
-            cr.stroke()
-        else:
-            cr.set_source_rgba(0, 0, 0, 0.25)
-            cr.set_line_width(1)
-            cr.rectangle(x + 0.5, y + 0.5, sw - 1, sh - 1)
-            cr.stroke()
-
-        cr.set_source_rgba(0.86, 0.87, 0.90, 0.92)
-        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-        cr.set_font_size(11)
-        label = f"第 {number} / {total} 頁"
-        ext = cr.text_extents(label)
-        cr.move_to(x + (sw - ext.width) / 2, y + sh + 13)
-        cr.show_text(label)
+    def set_selection(self, selection: set[int]):
+        for i, card in self.cards.items():
+            card.set_selected(i in selection)
 
 
 # ---------------------------------------------------------------------------
@@ -1099,6 +1100,9 @@ class PrintPage(Gtk.Box):
         box.append(c2)
 
         c3, b3 = card("③ 送印")
+        self.selection_label = Gtk.Label(label="", xalign=0)
+        self.selection_label.add_css_class("dim-label")
+        b3.append(self.selection_label)
         self.summary_label = Gtk.Label(label="", xalign=0)
         self.summary_label.add_css_class("dim-label")
         self.summary_label.set_wrap(True)
@@ -1126,6 +1130,20 @@ class PrintPage(Gtk.Box):
         self.info_label = Gtk.Label(label="", xalign=0)
         self.info_label.set_hexpand(True)
         bar.append(self.info_label)
+
+        sel_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        sel_group.add_css_class("linked")
+        for label, tip, cb in (
+            ("全選", "選取全部頁面", lambda *_: self.select_all()),
+            ("全不選", "清除選取", lambda *_: self.select_none()),
+            ("反向", "已選的取消、未選的選取", lambda *_: self.invert_selection()),
+        ):
+            btn = Gtk.Button(label=label)
+            btn.set_tooltip_text(tip)
+            btn.connect("clicked", cb)
+            sel_group.append(btn)
+        bar.append(sel_group)
+
         self.open_main_btn = Gtk.Button(label="加入檔案…")
         self.open_main_btn.connect("clicked", lambda *_: self.win.open_files())
         bar.append(self.open_main_btn)
@@ -1134,10 +1152,45 @@ class PrintPage(Gtk.Box):
         frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         frame.add_css_class("preview-frame")
         frame.set_vexpand(True)
-        self.canvas = PrintPreviewCanvas()
-        frame.append(self.canvas)
+        self.grid = PageGrid(self._toggle_page)
+        frame.append(self.grid)
         outer.append(frame)
         return outer
+
+    # -- 選頁 ---------------------------------------------------------
+    def _toggle_page(self, index: int):
+        self.win._selection_touched = True
+        if index in self.win.print_selection:
+            self.win.print_selection.discard(index)
+        else:
+            self.win.print_selection.add(index)
+        self.grid.set_selection(self.win.print_selection)
+        self.refresh_summary()
+
+    def select_all(self):
+        self.win._selection_touched = True
+        self.win.print_selection = set(range(len(self.win.doc)))
+        self.grid.set_selection(self.win.print_selection)
+        self.refresh_summary()
+
+    def select_none(self):
+        self.win._selection_touched = True
+        self.win.print_selection = set()
+        self.grid.set_selection(self.win.print_selection)
+        self.refresh_summary()
+
+    def invert_selection(self):
+        self.win._selection_touched = True
+        total = set(range(len(self.win.doc)))
+        self.win.print_selection = total - self.win.print_selection
+        self.grid.set_selection(self.win.print_selection)
+        self.refresh_summary()
+
+    def refresh_summary(self):
+        n = len(self.win.doc)
+        sel = len(self.win.print_selection)
+        self.selection_label.set_text(f"已選 {sel} / {n} 頁" if n else "")
+        self.print_btn.set_label(f"列印已選 {sel} 頁" if 0 < sel < n else "列印")
 
     def _on_setting_changed(self):
         self.win.save_ui_state()
@@ -1147,6 +1200,16 @@ class PrintPage(Gtk.Box):
     def refresh(self):
         win = self.win
         n = len(win.doc)
+        # 選取集合要跟著頁數增減維護；
+        # 使用者還沒手動改過就維持「全選」（新增頁面也會自動被選到）
+        win.print_selection = {i for i in win.print_selection if i < n}
+        if n and not win._selection_touched:
+            win.print_selection = set(range(n))
+
+        self.grid.rebuild(win.doc, win.print_selection)
+        self.grid.set_selection(win.print_selection)
+        self.refresh_summary()
+
         if n:
             self.file_label.set_text(f"目前文件：{n} 頁（第 {win.doc.index + 1} 頁）")
         else:
@@ -1157,15 +1220,15 @@ class PrintPage(Gtk.Box):
         self.info_label.set_text(
             f"共 {n} 頁 · {paper} · {duplex_text} · {dd_value(self.color_dd)}" if n else "沒有內容"
         )
+        sel = len(win.print_selection)
         self.summary_label.set_text(
-            f"共 {n} 頁，{self.copies_spin.get_value_as_int()} 份，{paper}，{duplex_text}"
+            (f"共 {n} 頁（列印 {sel} 頁），{self.copies_spin.get_value_as_int()} 份，{paper}，{duplex_text}"
+             if sel and sel != n else
+             f"共 {n} 頁，{self.copies_spin.get_value_as_int()} 份，{paper}，{duplex_text}")
             if n else "沒有內容可列印"
         )
-        self.print_btn.set_sensitive(bool(n))
+        self.print_btn.set_sensitive(bool(n and sel))
         self.clear_btn.set_sensitive(bool(n))
-        self.canvas.set_pages(
-            [p.rendered() for p in win.doc.pages], paper, duplex != "關閉", win.doc.index
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -1187,6 +1250,8 @@ class StudioWindow(Adw.ApplicationWindow):
         self._adjust_timer = 0
         self.current_page = "home"
         self.last_work_page = "scan"
+        self.print_selection: set[int] = set()
+        self._selection_touched = False
 
         self._build_ui()
         self.home.scan_tile.grab_focus()
@@ -1705,10 +1770,14 @@ class StudioWindow(Adw.ApplicationWindow):
         if not self.doc.pages:
             self.toast("沒有內容可列印")
             return
+        indices = sorted(i for i in self.print_selection if i < len(self.doc.pages))
+        if not indices:
+            self.toast("沒有選取任何頁面（點頁面即可選取，或用「全選」）")
+            return
         try:
             tmp = C.WORKDIR / "print"
             tmp.mkdir(parents=True, exist_ok=True)
-            pdf = self.doc.export_pdf(tmp / "job.pdf")
+            pdf = self.doc.export_pdf(tmp / "job.pdf", indices=indices)
         except C.StudioError as exc:
             self.toast(str(exc))
             return
@@ -1723,11 +1792,12 @@ class StudioWindow(Adw.ApplicationWindow):
         )
         copies = dd.copies_spin.get_value_as_int()
         self.busy_start()
-        self.status(f"送出列印：{len(self.doc.pages)} 頁 × {copies} 份")
+        scope = f"{len(indices)}/{len(self.doc.pages)} 頁" if len(indices) != len(self.doc.pages) else f"{len(indices)} 頁"
+        self.status(f"送出列印：{scope} × {copies} 份")
 
         def work():
             return C.print_files(queue, [pdf], options=options, copies=copies,
-                                 title=f"Brother Studio {len(self.doc.pages)}p")
+                                 title=f"Brother Studio {len(indices)}p")
 
         def done(job, err):
             self.busy_end()

@@ -680,6 +680,12 @@ class Page:
     def size(self) -> tuple[int, int]:
         return self.base.size
 
+    def preview(self, max_px: int = 420) -> Image.Image:
+        """給列印預覽用的縮小圖（已套用亮度/對比）。"""
+        img = self.rendered().copy()
+        img.thumbnail((max_px, max_px), Image.LANCZOS)
+        return img
+
     def thumbnail(self, box: int = 96) -> Image.Image:
         img = self.rendered()
         img = img.copy()
@@ -971,6 +977,12 @@ class Document:
             page.brightness = 0
             page.contrast = 0
 
+    def signature(self) -> tuple:
+        """頁面內容的輕量簽章；變了才需要重建預覽。"""
+        return tuple(
+            (id(p.base), p.base.size, p.brightness, p.contrast) for p in self.pages
+        )
+
     def drop_blank_pages(self) -> int:
         """刪掉判定為空白的頁面，回傳刪了幾頁。"""
         blanks = [i for i, p in enumerate(self.pages) if is_blank(p.base)]
@@ -1056,13 +1068,18 @@ class Document:
             raise StudioError(f"PDF 讀不到頁面：{err.strip() or path.name}")
         return pages
 
-    def export_pdf(self, path: Path) -> Path:
-        if not self.pages:
-            raise StudioError("文件是空的")
+    def export_pdf(self, path: Path, indices: Sequence[int] | None = None) -> Path:
+        """匯出 PDF。indices 給定時只匯出那幾頁（0 起）。"""
+        picked = (
+            list(self.pages) if indices is None
+            else [self.pages[i] for i in indices if 0 <= i < len(self.pages)]
+        )
+        if not picked:
+            raise StudioError("沒有選到任何頁面")
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        images = [p.rendered().convert("RGB") for p in self.pages]
-        dpi = float(self.pages[0].dpi or 300)
+        images = [p.rendered().convert("RGB") for p in picked]
+        dpi = float(picked[0].dpi or 300)
         images[0].save(
             path, "PDF", save_all=True, append_images=images[1:],
             resolution=dpi, quality=92,
