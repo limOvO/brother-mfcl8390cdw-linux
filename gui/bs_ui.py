@@ -64,20 +64,31 @@ APP_CSS = """
     opacity: 0.7;
 }
 .page-card {
-    padding: 8px;
+    padding: 6px;
     border-radius: 10px;
-    background-color: alpha(currentColor, 0.06);
+    background-color: transparent;
+    box-shadow: none;
 }
 .page-card:hover {
-    background-color: alpha(currentColor, 0.12);
+    background-color: alpha(currentColor, 0.10);
 }
-.page-selected {
+.paper-sheet {
+    background-color: #ffffff;
+    border-radius: 2px;
+    box-shadow: 0 3px 9px rgba(0, 0, 0, 0.55);
+}
+.paper-selected {
     outline: 3px solid @accent_bg_color;
-    outline-offset: -3px;
+    outline-offset: 2px;
 }
-.page-check {
-    font-weight: bold;
+.page-num {
+    font-size: 0.86em;
+    opacity: 0.6;
+}
+.page-num-selected {
+    opacity: 1;
     color: @accent_bg_color;
+    font-weight: bold;
 }
 .crop-bar {
     background-color: rgba(20, 20, 22, 0.88);
@@ -332,31 +343,40 @@ class PreviewCanvas(Gtk.DrawingArea):
 # ---------------------------------------------------------------------------
 
 class PageCard(Gtk.Button):
-    """列印預覽的一頁：點一下切換「要不要印」。"""
+    """列印預覽的一頁：白紙張 + 陰影 + 頁碼，點一下切換要不要印。
 
-    def __init__(self, index: int, texture: Gdk.Texture, selected: bool, on_toggle):
+    外觀刻意做成「紙張」而不是一般卡片：深色底上白紙、頁碼在下，
+    跟實際列印出來的樣子接近，也比較容易一眼看出頁序。
+    """
+
+    def __init__(self, index: int, texture: Gdk.Texture, selected: bool,
+                 on_toggle, total: int):
         super().__init__()
         self.index = index
         self.selected = selected
+        self.add_css_class("flat")          # 去掉按鈕預設底色，只留白紙
         self.add_css_class("page-card")
-        self.set_tooltip_text(f"第 {index + 1} 頁：點一下切換列印")
+        self.set_tooltip_text(f"第 {index + 1} / {total} 頁：點一下切換列印")
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+
+        self.sheet = Gtk.Box()
+        self.sheet.add_css_class("paper-sheet")
+        self.sheet.set_halign(Gtk.Align.CENTER)
+        self.sheet.set_size_request(184, 260)          # A4 比例
         self.pic = Gtk.Picture.new_for_paintable(texture)
         self.pic.set_content_fit(Gtk.ContentFit.CONTAIN)
         self.pic.set_can_shrink(True)
-        self.pic.set_size_request(150, 212)          # A4 比例
-        box.append(self.pic)
+        self.pic.set_margin_top(7)
+        self.pic.set_margin_bottom(7)
+        self.pic.set_margin_start(7)
+        self.pic.set_margin_end(7)
+        self.sheet.append(self.pic)
+        box.append(self.sheet)
 
-        foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        foot.set_halign(Gtk.Align.CENTER)
-        self.check = Gtk.Label(label="")
-        self.check.add_css_class("page-check")
-        self.num = Gtk.Label(label=f"第 {index + 1} 頁")
-        self.num.add_css_class("page-badge")
-        foot.append(self.check)
-        foot.append(self.num)
-        box.append(foot)
+        self.num = Gtk.Label(label=f"第 {index + 1} / {total} 頁")
+        self.num.add_css_class("page-num")
+        box.append(self.num)
 
         self.set_child(box)
         self.connect("clicked", lambda *_: on_toggle(self.index))
@@ -365,11 +385,11 @@ class PageCard(Gtk.Button):
     def set_selected(self, selected: bool):
         self.selected = selected
         if selected:
-            self.add_css_class("page-selected")
-            self.check.set_text("✓")
+            self.sheet.add_css_class("paper-selected")
+            self.num.add_css_class("page-num-selected")
         else:
-            self.remove_css_class("page-selected")
-            self.check.set_text("")
+            self.sheet.remove_css_class("paper-selected")
+            self.num.remove_css_class("page-num-selected")
 
 
 class PageGrid(Gtk.ScrolledWindow):
@@ -433,7 +453,7 @@ class PageGrid(Gtk.ScrolledWindow):
         for i, page in enumerate(doc.pages):
             tex = pil_to_texture(page.preview(320))
             self._textures.append(tex)          # 保持參考，避免被回收
-            card = PageCard(i, tex, i in selection, self.on_toggle)
+            card = PageCard(i, tex, i in selection, self.on_toggle, len(doc.pages))
             self.flow.append(card)
             self.cards[i] = card
 
@@ -1044,6 +1064,7 @@ class PrintPage(Gtk.Box):
     def __init__(self, win: "StudioWindow"):
         super().__init__(orientation=Gtk.Orientation.HORIZONTAL)
         self.win = win
+        self._syncing = False
         paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
         paned.set_position(330)
         paned.set_resize_start_child(False)
@@ -1097,6 +1118,19 @@ class PrintPage(Gtk.Box):
         for sw in (self.fit_switch, self.toner_switch):
             sw.connect("notify::active", lambda *_: self._on_setting_changed())
         b2.append(pair_switches("縮放符合頁面", self.fit_switch, "省碳粉", self.toner_switch))
+
+        # 頁數：全部 / 目前頁 / 自訂範圍（可手動輸入 1-3,5,8）
+        self.pages_dd = make_dropdown(["全部頁面", "目前頁", "自訂範圍"],
+                                      self._on_pages_mode_changed, width=100)
+        self.pages_entry = Gtk.Entry()
+        self.pages_entry.set_placeholder_text("例：1-3,5,8")
+        self.pages_entry.set_width_chars(10)
+        self.pages_entry.connect("activate", lambda *_: self._on_pages_entry_changed())
+        self.pages_entry.connect("changed", lambda *_: self._on_pages_entry_changed())
+        pages_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pages_row.append(self.pages_dd)
+        pages_row.append(self.pages_entry)
+        b2.append(row("頁數", pages_row))
         box.append(c2)
 
         c3, b3 = card("③ 送印")
@@ -1158,39 +1192,92 @@ class PrintPage(Gtk.Box):
         return outer
 
     # -- 選頁 ---------------------------------------------------------
+    def _set_selection(self, sel: set[int], *, touch: bool = True,
+                       sync_entry: bool = True, sync_mode: bool = True):
+        win = self.win
+        if self._syncing:
+            return
+        self._syncing = True
+        try:
+            if touch:
+                win._selection_touched = True
+            win.print_selection = set(sel)
+
+            n = len(win.doc)
+            mode = dd_value(self.pages_dd)
+            # 卡片操作 → 模式切成自訂範圍
+            if sync_mode and n:
+                if not win.print_selection:
+                    dd_select(self.pages_dd, "自訂範圍")
+                elif win.print_selection == set(range(n)):
+                    dd_select(self.pages_dd, "全部頁面")
+                elif win.print_selection == {win.doc.index}:
+                    dd_select(self.pages_dd, "目前頁")
+                else:
+                    dd_select(self.pages_dd, "自訂範圍")
+            mode = dd_value(self.pages_dd)
+            self.pages_entry.set_visible(mode == "自訂範圍")
+            if sync_entry and mode == "自訂範圍":
+                self.pages_entry.set_text(C.format_page_ranges(win.print_selection, n))
+
+            self.grid.set_selection(win.print_selection)
+            self.refresh_summary()
+        finally:
+            self._syncing = False
+
     def _toggle_page(self, index: int):
-        self.win._selection_touched = True
-        if index in self.win.print_selection:
-            self.win.print_selection.discard(index)
+        sel = set(self.win.print_selection)
+        if index in sel:
+            sel.discard(index)
         else:
-            self.win.print_selection.add(index)
-        self.grid.set_selection(self.win.print_selection)
-        self.refresh_summary()
+            sel.add(index)
+        self._set_selection(sel)
+
+    def _selection_all(self) -> set[int]:
+        return set(range(len(self.win.doc)))
 
     def select_all(self):
-        self.win._selection_touched = True
-        self.win.print_selection = set(range(len(self.win.doc)))
-        self.grid.set_selection(self.win.print_selection)
-        self.refresh_summary()
+        self._set_selection(self._selection_all())
 
     def select_none(self):
-        self.win._selection_touched = True
-        self.win.print_selection = set()
-        self.grid.set_selection(self.win.print_selection)
-        self.refresh_summary()
+        self._set_selection(set())
 
     def invert_selection(self):
-        self.win._selection_touched = True
-        total = set(range(len(self.win.doc)))
-        self.win.print_selection = total - self.win.print_selection
-        self.grid.set_selection(self.win.print_selection)
-        self.refresh_summary()
+        self._set_selection(self._selection_all() - set(self.win.print_selection))
+
+    def _on_pages_mode_changed(self):
+        if self._syncing:
+            return
+        n = len(self.win.doc)
+        mode = dd_value(self.pages_dd)
+        self.pages_entry.set_visible(mode == "自訂範圍")
+        if not n:
+            return
+        if mode == "全部頁面":
+            self._set_selection(self._selection_all(), sync_entry=False, sync_mode=False)
+        elif mode == "目前頁":
+            self._set_selection({self.win.doc.index}, sync_entry=False, sync_mode=False)
+        else:
+            self._set_selection(set(C.parse_page_ranges(self.pages_entry.get_text(), n)),
+                                sync_entry=False, sync_mode=False)
+
+    def _on_pages_entry_changed(self):
+        if self._syncing or dd_value(self.pages_dd) != "自訂範圍":
+            return
+        n = len(self.win.doc)
+        if not n:
+            return
+        # 邊打邊套用；打完「1-3,」這種中間狀態也當作 1-3
+        self._set_selection(set(C.parse_page_ranges(self.pages_entry.get_text(), n)),
+                            sync_entry=False, sync_mode=False)
 
     def refresh_summary(self):
         n = len(self.win.doc)
         sel = len(self.win.print_selection)
         self.selection_label.set_text(f"已選 {sel} / {n} 頁" if n else "")
-        self.print_btn.set_label(f"列印已選 {sel} 頁" if 0 < sel < n else "列印")
+        self.print_btn.set_label(
+            f"列印已選 {sel} 頁" if 0 < sel < n else ("列印" if sel else "列印（未選頁）")
+        )
 
     def _on_setting_changed(self):
         self.win.save_ui_state()
@@ -1205,6 +1292,12 @@ class PrintPage(Gtk.Box):
         win.print_selection = {i for i in win.print_selection if i < n}
         if n and not win._selection_touched:
             win.print_selection = set(range(n))
+            dd_select(self.pages_dd, "全部頁面")
+        elif n and dd_value(self.pages_dd) == "目前頁":
+            win.print_selection = {win.doc.index}
+        elif n and dd_value(self.pages_dd) == "自訂範圍":
+            win.print_selection = set(C.parse_page_ranges(self.pages_entry.get_text(), n))
+        self.pages_entry.set_visible(dd_value(self.pages_dd) == "自訂範圍")
 
         self.grid.rebuild(win.doc, win.print_selection)
         self.grid.set_selection(win.print_selection)

@@ -1150,6 +1150,59 @@ def scan_to_document(
     return pages
 
 
+def parse_page_ranges(text: str, total: int) -> list[int]:
+    """把 "1-3,5,8" 解析成 0 起的頁碼清單。解析不出東西時回傳全部頁。"""
+    all_pages = list(range(total))
+    text = (text or "").strip()
+    if not text:
+        return all_pages
+    text = text.replace("，", ",").replace("、", ",").replace(" ", "")
+    picked: set[int] = set()
+    for chunk in text.split(","):
+        if not chunk:
+            continue
+        chunk = chunk.replace("~", "-").replace("－", "-").replace("—", "-")
+        if "-" in chunk:
+            a, _, b = chunk.partition("-")
+            try:
+                lo = int(a) if a else 1
+                hi = int(b) if b else total
+            except ValueError:
+                continue
+            if lo > hi:
+                lo, hi = hi, lo
+            for n in range(lo, hi + 1):
+                if 1 <= n <= total:
+                    picked.add(n - 1)
+        else:
+            try:
+                n = int(chunk)
+            except ValueError:
+                continue
+            if 1 <= n <= total:
+                picked.add(n - 1)
+    return sorted(picked) if picked else all_pages
+
+
+def format_page_ranges(indices: Iterable[int], total: int) -> str:
+    """[0,1,2,4] → "1-3,5"（供 UI 回填用）。"""
+    idx = sorted(set(i for i in indices if 0 <= i < total))
+    if not idx:
+        return ""
+    if len(idx) == total:
+        return ""
+    parts: list[str] = []
+    start = prev = idx[0]
+    for n in idx[1:]:
+        if n == prev + 1:
+            prev = n
+            continue
+        parts.append(f"{start + 1}" if start == prev else f"{start + 1}-{prev + 1}")
+        start = prev = n
+    parts.append(f"{start + 1}" if start == prev else f"{start + 1}-{prev + 1}")
+    return ",".join(parts)
+
+
 def timestamp_name(prefix: str = "scan") -> str:
     from datetime import datetime
 
